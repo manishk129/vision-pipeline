@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vision-pipeline"
+version = "0.1.0"
+description = "Camera -> record -> motion gate -> YOLO/VLM pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "accelerate>=1.15.0",
+    "bitsandbytes>=0.50.2",
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "transformers>=5.22.2",
+    "ultralytics>=8.4.191",
+]
+
+[project.scripts]
+vision-pipeline = "vision_pipeline.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vision_pipeline"]
