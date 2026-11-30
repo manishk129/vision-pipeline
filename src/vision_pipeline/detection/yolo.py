@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import List, Optional, Union
 
 from ..constants import (
@@ -48,6 +49,7 @@ class YOLODetector:
         self.verbose = verbose
         self.log_yolo_raw = log_yolo_raw
         self._model = None
+        self._lock = threading.Lock()  # one shared detector across camera threads
         self.last_summary: list = []
 
     @staticmethod
@@ -187,15 +189,13 @@ class YOLODetector:
     def detect(self, frame) -> List[Detection]:
         """Run inference on one BGR frame, return detections above ``conf``.
 
-        - ``detect`` / ``segment`` models: one Detection per box, with the
-          instance-mask polygon attached when the model provides it.
-          With ``classes=None`` (the default) all 80 COCO classes apply.
-        - ``semantic`` models (e.g. ``yolo26n-sem.pt``, 19 ADE20K classes):
-          the model has NO boxes — it returns a per-pixel label map.
-          We convert it to one pseudo-Detection per present class
-          (union bbox + pixel count), so the rest of the pipeline
-          (logging, preview, DB) works unchanged.
+        The detector is shared by all camera threads, so inference is
+        serialised; camera pipelines still capture and preprocess in parallel.
         """
+        with self._lock:
+            return self._detect(frame)
+
+    def _detect(self, frame) -> List[Detection]:
         yolo_model = self._load()
         names_by_id = getattr(yolo_model, "names", None) or {i: n for i, n in enumerate(COCO_CLASSES)}
         class_ids = self._resolve_classes(names_by_id)

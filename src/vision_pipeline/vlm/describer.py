@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Optional
 
 from ..constants import (
     DEFAULT_VLM_DEVICE,
+    DEFAULT_VLM_FRAME_MAX_SIDE,
     DEFAULT_VLM_MAX_NEW_TOKENS,
     DEFAULT_VLM_MODEL,
     DEFAULT_VLM_PROMPT,
@@ -50,6 +52,7 @@ class QwenVLMDescriber:
         self.max_new_tokens = max_new_tokens
         self._processor = None
         self._model = None
+        self._lock = threading.Lock()  # one shared model across camera threads
         self._load_error: Optional[str] = None
 
     # --- lazy loading --------------------------------------------------------
@@ -194,13 +197,44 @@ class QwenVLMDescriber:
 
     def warm_up(self) -> None:
         """Load weights eagerly so failures surface at startup, not per event."""
-        self._load()
+        with self._lock:
+            self._load()
 
     # --- inference -----------------------------------------------------------
     def describe(self, frames) -> str:
-        """Return a text description of one BGR frame or a sequence of BGR frames."""
+        """Return a text description of one BGR frame or a sequence of BGR frames.
+
+        The model instance is shared by all camera threads, so inference is
+        serialised; capture and preprocessing still run in parallel.
+        """
+        with self._lock:
+            return self._describe(frames)
+
+    @staticmethod
+    def _to_pil(frame):
+        """BGR numpy frame -> RGB PIL image, downscaled to a VLM-safe size.
+
+        Camera frames are full resolution (1080p+). Resizing them here keeps
+        the video processor from holding several full-size copies in system
+        RAM, which is what got the process OOM-killed on a small machine.
+        """
         import cv2
         from PIL import Image
+
+        if not hasattr(frame, "shape"):
+            return frame
+        height, width = frame.shape[:2]
+        longest = max(height, width)
+        if longest > DEFAULT_VLM_FRAME_MAX_SIDE:
+            scale = DEFAULT_VLM_FRAME_MAX_SIDE / longest
+            frame = cv2.resize(
+                frame,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+    def _describe(self, frames) -> str:
         import torch
 
         processor, model = self._load()
@@ -213,10 +247,7 @@ class QwenVLMDescriber:
         if not frame_list:
             return ""
 
-        pil_frames = [
-            Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) if hasattr(f, "shape") else f
-            for f in frame_list
-        ]
+        pil_frames = [self._to_pil(f) for f in frame_list]
 
         if len(pil_frames) == 1:
             conversation = [
@@ -248,7 +279,8 @@ class QwenVLMDescriber:
                 conversation, tokenize=False, add_generation_prompt=True
             )
             inputs = processor(
-                text=[text_input], videos=[pil_frames], return_tensors="pt"
+                text=[text_input], videos=[pil_frames], return_tensors="pt",
+                cap_pixels_per_frame=True, do_sample_frames=False,
             ).to(model.device)
 
         with torch.inference_mode():

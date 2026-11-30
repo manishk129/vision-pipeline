@@ -40,6 +40,10 @@ from .constants import (
     DEFAULT_DEVICE,
     DEFAULT_DIFF_THRESHOLD,
     DEFAULT_EMIT_INTERVAL,
+    DEFAULT_FEED_ENABLED,
+    DEFAULT_FEED_QUEUE_NAME,
+    DEFAULT_FEED_REDIS_HOST,
+    DEFAULT_FEED_REDIS_PORT,
     DEFAULT_IMGSZ,
     DEFAULT_LOG_LEVEL,
     DEFAULT_LOG_YOLO_RAW,
@@ -70,6 +74,7 @@ from .core.events import EventBus
 from .core.logging_utils import configure_logging
 from .detection.base import create_detector, annotate
 from .detection.stage import DetectionStage
+from .feed.publisher import FeedPublisher
 from .motion.detector import MotionDetector
 from .motion.gate import MotionGate
 from .recording.recorder import SegmentRecorder
@@ -83,8 +88,11 @@ logger = logging.getLogger(__name__)
 
 def parse_args():
     p = argparse.ArgumentParser(description="Record a camera and gate it by motion")
-    p.add_argument("--source", default=PHONE_CAMERA_RTSP, help="webcam index, RTSP/HTTP URL, or video file")
-    p.add_argument("--camera-id", default=DEFAULT_CAMERA_ID)
+    p.add_argument("--source", action="append", default=None,
+                   help="webcam index, RTSP/HTTP URL, or video file; repeat for multiple "
+                        "cameras (default: PHONE_CAMERA_RTSP from constants.py)")
+    p.add_argument("--camera-id", default=DEFAULT_CAMERA_ID,
+                   help="camera id for a single source (multi-source runs use cam0, cam1, ...)")
     p.add_argument("--data-dir", default=DEFAULT_DATA_DIR, help="where recordings, snapshots and index.db go")
     p.add_argument("--no-display", action="store_true", help="run without the preview window")
 
@@ -157,6 +165,18 @@ def _parse_classes(value: str):
     return [c.strip() for c in value.split(",") if c.strip()] or None
 
 
+def _parse_sources(cli_sources):
+    """CLI sources win; otherwise use the PHONE_CAMERA_RTSP array from constants."""
+    sources = list(cli_sources) if cli_sources else list(PHONE_CAMERA_RTSP) or [DEFAULT_SOURCE]
+    return sources
+
+
+def _camera_ids(count: int, base_id: str):
+    if count == 1:
+        return [base_id]
+    return [f"cam{index}" for index in range(count)]
+
+
 def next_stage_stub(bus: EventBus, halt: threading.Event) -> None:
     """Placeholder consumer when no detector is selected. It only prints what it receives."""
     while True:
@@ -190,96 +210,53 @@ def draw_preview(captured_frame, motion_boxes, motion_gate, motion_score, is_rec
     return preview_frame
 
 
-def main():
-    args = parse_args()
-    log_file_path = configure_logging(args.data_dir, console_level=args.log_level, log_dir=args.log_dir)
+def run_camera(args, index, source, camera_id, halt, show,
+               object_detector=None, vlm_describer=None, publisher=None):
+    """Run one complete camera pipeline: capture -> record -> motion -> detect/VLM."""
+    capture_source = FrameSource(source).start()
     logger.info(
-        "run starting args=%s log_file=%s",
-        vars(args), log_file_path if log_file_path is not None else "console-only",
-    )
-    data = args.data_dir
-    show = not args.no_display
-
-    index = Index(os.path.join(data, "index.db"))
-    capture_source = FrameSource(args.source).start()
-    logger.info(
-        "source=%r reported_fps=%.1f data_dir=%s",
-        args.source, capture_source.fps, os.path.abspath(data),
+        "camera=%s source=%r reported_fps=%.1f data_dir=%s",
+        camera_id, source, capture_source.fps, os.path.abspath(args.data_dir),
     )
 
     recorder = None
     if not args.no_record:
-        recorder = SegmentRecorder(capture_source, index, args.camera_id, os.path.join(data, "recordings"),
+        recorder = SegmentRecorder(capture_source, index, camera_id, os.path.join(args.data_dir, "recordings"),
                                    fps=args.record_fps, segment_seconds=args.segment_seconds,
                                    retention_hours=args.retention_hours, container=args.container)
         recorder.start()
 
     motion_detector = MotionDetector(args.analysis_width, diff_threshold=args.diff_threshold,
-                              min_area_frac=args.min_area, alpha=args.alpha)
-    motion_gate = MotionGate(args.camera_id, args.start_frames, args.quiet_seconds, args.emit_interval)
+                                     min_area_frac=args.min_area, alpha=args.alpha)
+    motion_gate = MotionGate(camera_id, args.start_frames, args.quiet_seconds, args.emit_interval)
     bus = EventBus()
     vlm_bus = EventBus()
-    sink = EventSink(index, os.path.join(data, "events"), bus, extra_buses=(vlm_bus,))
+    sink = EventSink(index, os.path.join(args.data_dir, "events"), bus, extra_buses=(vlm_bus,))
 
-    halt = threading.Event()
+    stage_halt = threading.Event()
     stub_consumer = None
     detection_stage = None
-    object_detector = None
-    if args.detector == "none":
-        logger.info("no detector selected, printing events only")
-        stub_consumer = threading.Thread(target=next_stage_stub, args=(bus, halt), daemon=True)
+    if object_detector is None:
+        logger.info("camera=%s: no detector selected, printing events only", camera_id)
+        stub_consumer = threading.Thread(target=next_stage_stub, args=(bus, stage_halt),
+                                         daemon=True, name=f"stub-{camera_id}")
         stub_consumer.start()
     else:
-        logger.info(
-            "creating detector %s model=%s conf=%s device=%s imgsz=%s classes=%s log_yolo_raw=%s",
-            args.detector, args.model, args.conf, args.device, args.imgsz, args.classes, args.log_yolo_raw,
-        )
-        object_detector = create_detector(args.detector, model=args.model, conf=args.conf,
-                                       device=args.device, classes=_parse_classes(args.classes),
-                                       imgsz=args.imgsz, log_yolo_raw=args.log_yolo_raw)
-        detection_stage = DetectionStage(bus, index, object_detector, os.path.join(data, "events"))
+        detection_stage = DetectionStage(bus, index, object_detector,
+                                         os.path.join(args.data_dir, "events"))
         detection_stage.start()
-        # Warm weights once so errors surface immediately, not per frame
-        try:
-            object_detector.ensure_weights()  # type: ignore[attr-defined]
-            logger.info(
-                "detector %s ready (device=%r, classes=%s)",
-                args.detector, object_detector.device, len(object_detector.class_names),  # type: ignore[attr-defined]
-            )
-        except Exception as exc:
-            logger.warning(
-                "detector warm-up failed: %s (check --model/--device; continuing motion-only)", exc,
-            )
 
     vlm_stage = None
-    if args.vlm:
-        logger.info(
-            "creating VLM describer model=%s prompt=%r device=%s max_new_tokens=%s",
-            args.vlm_model, args.vlm_prompt, args.vlm_device, args.vlm_max_new_tokens,
-        )
-        vlm_describer = QwenVLMDescriber(model=args.vlm_model, prompt=args.vlm_prompt,
-                                         device=args.vlm_device,
-                                         max_new_tokens=args.vlm_max_new_tokens)
-        vlm_on_start_only = not args.vlm_all_frames
-        vlm_stage = VLMStage(vlm_bus, vlm_describer, on_start_only=vlm_on_start_only,
-                             num_frames=args.vlm_num_frames)
+    if vlm_describer is not None:
+        vlm_stage = VLMStage(vlm_bus, vlm_describer, on_start_only=not args.vlm_all_frames,
+                             num_frames=args.vlm_num_frames, publisher=publisher)
         vlm_stage.start()
-        try:
-            vlm_describer.warm_up()  # downloads/loads weights at startup, not per event
-        except Exception as exc:
-            logger.warning(
-                "VLM warm-up failed: %s (check --vlm-model/--vlm-device; continuing without captions)", exc,
-            )
-        else:
-            logger.info("VLM ready (describing %s)",
-                        "the first frame of each episode" if vlm_on_start_only
-                        else "every frame-carrying event in an episode (start+frame)")
 
     min_gap = 1.0 / args.motion_fps
     last_seq, last_analysed = -1, 0.0
     motion_score, motion_boxes = 0.0, []
     try:
-        while True:
+        while not halt.is_set():
             item = capture_source.read(last_seq)
             if item is not None:
                 last_seq, event_ts, captured_frame = item
@@ -291,24 +268,27 @@ def main():
                 if show:
                     live_detections = detection_stage.get_latest() if detection_stage is not None else []
                     cv2.imshow(PREVIEW_WINDOW_TITLE,
-                               draw_preview(captured_frame, motion_boxes, motion_gate, motion_score, recorder is not None,
-                                            detections=live_detections, show_conf=args.show_conf))
+                               draw_preview(captured_frame, motion_boxes, motion_gate, motion_score,
+                                            recorder is not None, detections=live_detections,
+                                            show_conf=args.show_conf))
             elif capture_source.ended.is_set():
                 break
             else:
                 time.sleep(0.003)
 
             if recorder is not None and not recorder.is_alive() and not capture_source.ended.is_set():
-                logger.warning("recorder stopped, shutting down")
+                logger.warning("camera=%s recorder stopped, shutting down", camera_id)
                 break
             if show and cv2.waitKey(1) & 0xFF == ord("q"):
+                halt.set()
                 break
     except KeyboardInterrupt:
-        logger.debug("keyboard interrupt, shutting down")
+        logger.debug("keyboard interrupt, shutting down camera=%s", camera_id)
+        halt.set()
     finally:
         for motion_event in motion_gate.flush():
             sink.handle(motion_event)
-        halt.set()
+        stage_halt.set()
         if stub_consumer is not None:
             stub_consumer.join(timeout=3)
         if detection_stage is not None:
@@ -318,10 +298,106 @@ def main():
         if recorder is not None:
             recorder.stop()
         capture_source.stop()
-        index.close()
+        logger.debug("camera=%s done (events dropped by the hand-off queues: detection=%s vlm=%s)",
+                     camera_id, bus.dropped, vlm_bus.dropped)
+
+
+def main():
+    args = parse_args()
+    log_file_path = configure_logging(args.data_dir, console_level=args.log_level, log_dir=args.log_dir)
+    logger.info(
+        "run starting args=%s log_file=%s",
+        vars(args), log_file_path if log_file_path is not None else "console-only",
+    )
+    sources = _parse_sources(args.source)
+    camera_ids = _camera_ids(len(sources), args.camera_id)
+    show = not args.no_display and len(sources) == 1
+    if not args.no_display and len(sources) > 1:
+        logger.info("multiple cameras: preview window disabled")
+    logger.info("starting %d camera pipeline(s): %s", len(sources),
+                ", ".join(f"{camera_id}={source!r}" for camera_id, source in zip(camera_ids, sources)))
+
+    index = Index(os.path.join(args.data_dir, "index.db"))
+    halt = threading.Event()
+
+    object_detector = None
+    if args.detector != "none":
+        logger.info(
+            "creating detector %s model=%s conf=%s device=%s imgsz=%s classes=%s log_yolo_raw=%s",
+            args.detector, args.model, args.conf, args.device, args.imgsz, args.classes, args.log_yolo_raw,
+        )
+        object_detector = create_detector(args.detector, model=args.model, conf=args.conf,
+                                          device=args.device, classes=_parse_classes(args.classes),
+                                          imgsz=args.imgsz, log_yolo_raw=args.log_yolo_raw)
+        try:
+            object_detector.ensure_weights()  # type: ignore[attr-defined]
+            logger.info(
+                "detector %s ready (device=%r, classes=%s) shared by all cameras",
+                args.detector, object_detector.device, len(object_detector.class_names),  # type: ignore[attr-defined]
+            )
+        except Exception as exc:
+            logger.warning(
+                "detector warm-up failed: %s (check --model/--device; continuing motion-only)", exc,
+            )
+            object_detector = None
+
+    vlm_describer = None
+    publisher = None
+    if args.vlm:
+        logger.info(
+            "creating VLM describer model=%s prompt=%r device=%s max_new_tokens=%s",
+            args.vlm_model, args.vlm_prompt, args.vlm_device, args.vlm_max_new_tokens,
+        )
+        vlm_describer = QwenVLMDescriber(model=args.vlm_model, prompt=args.vlm_prompt,
+                                         device=args.vlm_device,
+                                         max_new_tokens=args.vlm_max_new_tokens)
+        try:
+            vlm_describer.warm_up()  # downloads/loads weights at startup, not per event
+        except Exception as exc:
+            logger.warning(
+                "VLM warm-up failed: %s (check --vlm-model/--vlm-device; continuing without captions)", exc,
+            )
+        else:
+            vlm_on_start_only = not args.vlm_all_frames
+            logger.info("VLM ready (describing %s) shared by all cameras",
+                        "the first frame of each episode" if vlm_on_start_only
+                        else "every frame-carrying event in an episode (start+frame)")
+        if DEFAULT_FEED_ENABLED:
+            logger.info(
+                "publishing VLM descriptions to redis queue %r at %s:%s",
+                DEFAULT_FEED_QUEUE_NAME, DEFAULT_FEED_REDIS_HOST, DEFAULT_FEED_REDIS_PORT,
+            )
+            publisher = FeedPublisher()
+
+    try:
+        if len(sources) == 1:
+            run_camera(args, index, sources[0], camera_ids[0], halt, show,
+                       object_detector, vlm_describer, publisher)
+        else:
+            camera_threads = [
+                threading.Thread(
+                    target=run_camera,
+                    args=(args, index, source, camera_id, halt, show,
+                          object_detector, vlm_describer, publisher),
+                    name=f"pipeline-{camera_id}",
+                    daemon=True,
+                )
+                for source, camera_id in zip(sources, camera_ids)
+            ]
+            for camera_thread in camera_threads:
+                camera_thread.start()
+            try:
+                while any(camera_thread.is_alive() for camera_thread in camera_threads):
+                    time.sleep(0.2)
+            except KeyboardInterrupt:
+                logger.debug("keyboard interrupt, shutting down all cameras")
+            finally:
+                halt.set()
+                for camera_thread in camera_threads:
+                    camera_thread.join(timeout=10)
+    finally:
         cv2.destroyAllWindows()
-        logger.debug("done (events dropped by the hand-off queues: detection=%s vlm=%s)",
-                     bus.dropped, vlm_bus.dropped)
+        index.close()
 
 
 if __name__ == "__main__":

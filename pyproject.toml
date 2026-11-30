@@ -11,8 +11,10 @@ requires-python = ">=3.11"
 dependencies = [
     "accelerate>=1.15.0",
     "bitsandbytes>=0.50.2",
+    "bullmq>=0.9",
     "numpy>=1.26",
     "opencv-python>=4.9",
+    "redis>=5",
     "transformers>=5.22.2",
     "ultralytics>=8.4.191",
 ]

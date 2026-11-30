@@ -3,6 +3,7 @@
 Mirrors ``detection/stage.py``: a background thread on its own ``EventBus``
 (so the detector and the VLM each get every event independently), calling
 ``describer.describe(frame)`` and writing the description to the per-run log.
+An optional publisher forwards each description to the feed queue.
 """
 
 from __future__ import annotations
@@ -28,21 +29,23 @@ class VLMStage(threading.Thread):
         describer,
         on_start_only: bool = DEFAULT_VLM_ON_START_ONLY,
         num_frames: int = DEFAULT_VLM_NUM_FRAMES,
+        publisher=None,
     ):
         super().__init__(name="vlm", daemon=True)
         self.bus = bus
         self.describer = describer
         self.on_start_only = on_start_only
         self.num_frames = max(1, num_frames)
+        self.publisher = publisher
         self.error: Optional[Exception] = None
         self._halt = threading.Event()
-        self._buffer: list = []
+        self._buffer: list = []  # (frame, event ts)
         self._current_episode: Optional[int] = None
 
     def stop(self) -> None:
         self._halt.set()
 
-    def _handle(self, event, frames: list) -> None:
+    def _handle(self, event, frames: list, frame_start_ts: float) -> None:
         if not frames:
             return
         started_at = time.time()
@@ -56,10 +59,21 @@ class VLMStage(threading.Thread):
         # (includes bus queue wait + describe() inference time)
         latency = time.time() - event.ts
         logger.info(
-            "VLM episode %s %s ts=%.3f frames=%d took=%.2fs latency=%.2fs frame=%s description=%r",
-            event.event_id, event.kind, event.ts, len(frames), elapsed, latency,
+            "VLM camera=%s episode=%s %s ts=%.3f frames=%d took=%.2fs latency=%.2fs frame=%s description=%r",
+            event.camera_id, event.event_id, event.kind, event.ts, len(frames), elapsed, latency,
             event.snapshot_path or "", description,
         )
+        if self.publisher is not None:
+            self.publisher.publish(
+                event,
+                frame_start_ts=frame_start_ts,
+                frame_end_ts=event.ts,
+                description=description,
+                frame_count=len(frames),
+                elapsed=elapsed,
+                latency=latency,
+                model_name=getattr(self.describer, "model_name", None),
+            )
 
     def run(self) -> None:
         while True:
@@ -96,7 +110,7 @@ class VLMStage(threading.Thread):
                 self._buffer.clear()
 
             if e.frame is not None:
-                self._buffer.append(e.frame)
+                self._buffer.append((e.frame, e.ts))
                 if len(self._buffer) > self.num_frames:
                     self._buffer.pop(0)
 
@@ -112,4 +126,5 @@ class VLMStage(threading.Thread):
         skipped = len(candidates) - 1
         if skipped:
             logger.debug("VLM coalesced %d queued frame event(s), describing the newest window", skipped)
-        self._handle(candidates[-1], list(self._buffer))
+        frames = [frame for frame, _ in self._buffer]
+        self._handle(candidates[-1], frames, self._buffer[0][1])

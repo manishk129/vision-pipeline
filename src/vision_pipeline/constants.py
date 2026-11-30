@@ -25,7 +25,12 @@ INDEX_PATH = os.path.join(DATA_DIR, INDEX_FILENAME)
 
 # --- capture ----------------------------------------------------------------
 DEFAULT_SOURCE = "0"
-PHONE_CAMERA_RTSP = "rtsp://192.168.1.9:8554/"
+# One entry per camera. Each source gets its own capture, recording, motion,
+# detection and VLM pipeline; multi-camera runs use camera ids cam0, cam1, ...
+PHONE_CAMERA_RTSP = [
+    "rtsp://192.168.1.9:8554/",
+    "rtsp://192.168.1.36:8554/"
+]
 DEFAULT_CAMERA_ID = "cam0"
 DEFAULT_RECONNECT_DELAY = 2.0
 CAPTURE_BUFFER_SIZE = 1  # CAP_PROP_BUFFERSIZE
@@ -51,7 +56,7 @@ DEFAULT_QUIET_SECONDS = 3.0
 DEFAULT_EMIT_INTERVAL = 1.0
 
 # --- detection (YOLO) -------------------------------------------------------
-DEFAULT_DETECTOR = "yolo"
+DEFAULT_DETECTOR = "none"
 DEFAULT_YOLO_MODEL = "yolo26m.pt"  # relative to ``models/`` on first use
 DEFAULT_MODEL = os.path.join(MODELS_DIR, DEFAULT_YOLO_MODEL)
 DEFAULT_MODEL_FILENAME = os.path.basename(DEFAULT_MODEL)
@@ -73,6 +78,7 @@ DEFAULT_VLM_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 DEFAULT_VLM_PROMPT = "Identify if actions being done by the person in the video"
 DEFAULT_VLM_MAX_NEW_TOKENS = 128
 DEFAULT_VLM_NUM_FRAMES = 8
+DEFAULT_VLM_FRAME_MAX_SIDE = 640  # downscale before the video processor; keeps CPU/RAM in check
 # True  = describe only the episode's first ("start") frame (cheap).
 # False = describe every frame-carrying event in the episode ("start" +
 #         "frame" kinds) so changes inside the episode are captured.
@@ -84,6 +90,17 @@ DEFAULT_VLM_DEVICE = "gpu"  # friendly name; normalized like the YOLO device
 # --- storage / events -------------------------------------------------------
 JPEG_QUALITY = 85
 EVENT_BUS_MAXSIZE = 64
+
+# --- feed publishing (BullMQ queue consumed by vision-core-engine) ----------
+# Edit these directly; publishing has no CLI flags.
+DEFAULT_FEED_ENABLED = True
+DEFAULT_FEED_QUEUE_NAME = "feed"
+FEED_JOB_NAME = "summarize"
+DEFAULT_FEED_REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
+DEFAULT_FEED_REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+DEFAULT_FEED_REDIS_TIMEOUT = 3.0  # seconds; keeps a dead Redis from stalling the VLM stage
+DEFAULT_FEED_SOURCE_LOCATION = "Cam0"
+DEFAULT_FEED_SOURCE_COMPANY_ID = "manish company"
 
 # --- logging ----------------------------------------------------------------
 LOG_DIRNAME = "logs"

@@ -78,7 +78,9 @@ vlm/
     │   └── stage.py                DetectionStage thread (bus → detect → store)
     ├── vlm/
     │   ├── describer.py            QwenVLMDescriber: only Hugging-Face-specific file
-    │   └── stage.py                VLMStage thread (own bus → describe → log)
+    │   └── stage.py                VLMStage thread (own bus → describe → log → optional publish)
+    ├── feed/
+    │   └── publisher.py            FeedPublisher: VLM text → BullMQ 'feed' queue
     └── storage/
         ├── index.py                Index: SQLite segments / events / detections
         └── sink.py                 EventSink: snapshot + DB row + publish
@@ -173,6 +175,16 @@ vlm/
   unaffected.
 - CLI: `--vlm` to enable, `--vlm-model`, `--vlm-prompt`,
   `--vlm-max-new-tokens`, `--vlm-device`, `--vlm-all-frames`.
+- **Feed publishing** (`feed/publisher.py`, off by default): set
+  `DEFAULT_FEED_ENABLED` in `constants.py` to publish every VLM description to
+  the core engine's BullMQ `feed` queue as one `IncomingFeedDto` (a one-element
+  batch, matching the worker's `Job<FeedEvent[]>`). `frameDescription` is the
+  VLM text; `metadata` carries the event id, motion scores, frame count, model
+  name and VLM timings. The message id is `<camera>-<event>-<end-epoch-ms>`.
+  `sourceLocation` / `sourceCompanyId` and the Redis host/port are also
+  constants (`$REDIS_HOST` / `$REDIS_PORT` or localhost:6379 by default).
+  Publishing is best-effort: a Redis failure is logged and the pipeline keeps
+  running. BullMQ is not a plain list, so `LPUSH` will not reach the worker.
 
 ### 3.6 storage — `Index` + `EventSink`
 - `Index` (SQLite, WAL, thread-safe via a lock):
@@ -197,7 +209,7 @@ vlm/
 
 ## 4. CLI surface
 
-Groups: general (`--source --camera-id --data-dir --no-display`), recording
+Groups: general (`--source` repeatable, one per camera; `--camera-id --data-dir --no-display`), recording
 (`--no-record --record-fps --segment-seconds --retention-hours --container`),
 motion (`--motion-fps --analysis-width --diff-threshold --min-area --alpha
 --start-frames --quiet-seconds --emit-interval`), detection (`--detector
@@ -231,13 +243,25 @@ Two-threshold model: `--conf` gates what reaches the DB and logs;
 | SegmentRecorder   | segments table + video files    | frame cell                   |
 | main (cli)        | MotionEvents → EventSink        | frame cell                   |
 | DetectionStage    | detections rows, *_det.jpg      | EventBus (detection)         |
-| VLMStage          | description log lines           | EventBus (vlm)               |
+| VLMStage          | description log lines, feed messages | EventBus (vlm)          |
 | next_stage_stub   | log lines                       | EventBus (when `--detector none`) |
 
 Shared state: the frame cell (locked), the SQLite `Index` (locked), the
 `EventBus` (queue), and the detection "latest" cell (locked, TTL'd). Frames
 handed to consumers are treated as read-only; anything that draws copies
 first (`annotate()`, `draw_preview()`).
+
+**Multiple cameras:** `cli.main()` runs one complete `run_camera()` pipeline
+per source. Sources come from repeated `--source` flags or the
+`PHONE_CAMERA_RTSP` array in `constants.py`; multi-camera ids are `cam0`,
+`cam1`, ... Each pipeline gets its own `FrameSource`, `SegmentRecorder`,
+`MotionDetector`/`MotionGate`, two `EventBus`es, `EventSink`, `DetectionStage`
+and `VLMStage`, so capture and motion analysis run in parallel. The SQLite
+`Index`, one YOLO detector and one VLM describer are shared across cameras to
+avoid multiplying GPU memory; the model wrappers serialise inference with a
+lock, so GPU work is queued while capture/preprocessing stays parallel. Feed
+messages are published to the same `feed` queue and carry each event's own
+`camera_id`. The preview window is only enabled for a single camera.
 
 ## 6. Extending
 
